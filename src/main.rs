@@ -187,60 +187,83 @@ fn relative_target(call: usize, displacement: i32, len: usize) -> Result<usize, 
 // Patch tables (from unknowntrojan — render guards & timer mines)
 // ========================================================================
 
-const PATCHES_OLD: &'static [(&'static [Option<u8>], &'static [u8])] = &[
-    (
-        pattern!(
+type BytePattern = &'static [Option<u8>];
+
+struct PatchSpec {
+    name: &'static str,
+    variants: &'static [BytePattern],
+    replacement: &'static [u8],
+}
+
+const PATCHES_OLD: &'static [PatchSpec] = &[
+    PatchSpec {
+        name: "legacy render guard 0",
+        variants: &[pattern!(
             0x0F, 0x84, _, _, _, _, 0xE8, _, _, _, _, 0x33, 0xD2, 0x48, 0x8B, 0xC8, 0xE8, _, _, _,
             _, 0x84, 0xC0, 0x0F, 0x85
-        ),
-        &[0x90, 0xE9],
-    ),
-    (
-        pattern!(
+        )],
+        replacement: &[0x90, 0xE9],
+    },
+    PatchSpec {
+        name: "legacy render guard 1",
+        variants: &[pattern!(
             0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0x51, 0x20, 0x48, 0x8B, 0xD9, 0xC6, 0x41,
             0x24, 0x00, 0x83, 0xEA, 0x01, 0x74
-        ),
-        &[0xB0, 0x01, 0xC3],
-    ),
+        )],
+        replacement: &[0xB0, 0x01, 0xC3],
+    },
 ];
 
-const PATCHES_20: &'static [(&'static [Option<u8>], &'static [u8])] = &[
-    (
-        pattern!(
+const PATCHES_20: &'static [PatchSpec] = &[
+    PatchSpec {
+        name: "render guard 0",
+        variants: &[pattern!(
             0x74, _, 0x48, 0x8B, 0x44, 0x24, _, 0x8B, 0x4C, 0x24, _, 0x89, 0x48, _, 0x33, 0xC0,
             0xEB, _, 0x48, 0x8B, 0x44, 0x24
-        ),
-        &[0xEB],
-    ),
-    (
-        pattern!(
+        )],
+        replacement: &[0xEB],
+    },
+    PatchSpec {
+        name: "render guard 1",
+        variants: &[pattern!(
             0x74, _, 0x48, 0x8B, 0x44, 0x24, _, 0x8B, 0x4C, 0x24, _, 0x89, 0x48, _, 0x33, 0xC0,
             0xEB, _, 0xB8, 0x01, 0x00, 0x00, 0x00
-        ),
-        &[0xEB],
-    ),
-    (
+        )],
+        replacement: &[0xEB],
+    },
+    PatchSpec {
+        name: "render guard 2",
         // v21 FIX: Use NOP + JMP preserving original rel32 offset instead
         // of hardcoded 0xA4.
-        pattern!(
+        variants: &[pattern!(
             0x0F, 0x84, _, _, _, _, 0xFF, 0x15, _, _, _, _, 0x83, 0xF8, 0x02, 0x75
-        ),
-        &[0x90, 0xE9],
-    ),
-    (
-        pattern!(
+        )],
+        replacement: &[0x90, 0xE9],
+    },
+    PatchSpec {
+        name: "render guard 3",
+        variants: &[pattern!(
             0x84, 0xC0, 0x0F, 0x84, _, _, _, _, 0xE8, _, _, _, _, 0x48, 0x8B, 0xC8, 0xE8, _, _, _,
             _, 0x84, 0xC0, 0x0F, 0x85, _, _, _, _, 0xE8
-        ),
-        &[0xB0, 0x01],
-    ),
-    (
-        pattern!(
-            0x84, 0xC0, 0x0F, 0x85, _, _, _, _, 0xE8, _, _, _, _, 0x48, 0x8B, 0xD0, 0xC7, 0x44,
-            0x24, _, 0x00, 0x00, 0x00, 0x00
-        ),
-        &[0xB0, 0x01],
-    ),
+        )],
+        replacement: &[0xB0, 0x01],
+    },
+    PatchSpec {
+        name: "render guard 4",
+        // Resolve 21.2 changed `mov dword ptr [rsp+??], 0` (C7 44 24 ?? 00 00 00 00)
+        // into `xor edi, edi; mov dword ptr [rsp+??], edi` (33 FF 89 7C 24 ??).
+        variants: &[
+            pattern!(
+                0x84, 0xC0, 0x0F, 0x85, _, _, _, _, 0xE8, _, _, _, _, 0x48, 0x8B, 0xD0, 0xC7, 0x44,
+                0x24, _, 0x00, 0x00, 0x00, 0x00
+            ),
+            pattern!(
+                0x84, 0xC0, 0x0F, 0x85, _, _, _, _, 0xE8, _, _, _, _, 0x48, 0x8B, 0xD0, 0x33, 0xFF,
+                0x89, 0x7C, 0x24, _
+            ),
+        ],
+        replacement: &[0xB0, 0x01],
+    },
 ];
 
 /// `RLM_LICENSE=blackmagic.lic`
@@ -275,11 +298,19 @@ enum PatchError {
     ResolveNotFound,
     #[error("A pattern that should only be present once was instead present {0} times.")]
     SignatureOccurrenceMismatch(usize),
+    #[error(
+        "patch[{index}] ({name}): no signature match; this Resolve build is unsupported or the file is already patched."
+    )]
+    SignatureMissing { index: usize, name: &'static str },
+    #[error("patch[{index}] ({name}): expected exactly one signature match, found {occurrences}.")]
+    SignatureOccurrenceMismatchAt {
+        index: usize,
+        name: &'static str,
+        occurrences: usize,
+    },
     #[error("This version of Resolve is either not compatible or was already patched.")]
     NoSignatureFound,
-    #[error(
-        "Unable to create backup (it may already exist); existing backups are never overwritten."
-    )]
+    #[error("Unable to create backup next to Resolve.exe.")]
     BackupFailed,
     #[error("Unable to write patched Resolve.exe back.")]
     WriteFailed,
@@ -356,23 +387,45 @@ fn patch(resolve_path: &str, dry_run: bool) -> Result<(), PatchError> {
 
     let mut patched = false;
 
-    for (i, (sig, replacement)) in patches.iter().enumerate() {
-        let searcher = coolfindpattern::PatternSearcher::new(&data, sig);
-
-        let occs: Vec<usize> = searcher.collect();
-
-        match occs.len() {
-            0 => {
-                return Err(PatchError::NoSignatureFound);
+    for (i, spec) in patches.iter().enumerate() {
+        let mut occs = Vec::new();
+        for variant in spec.variants {
+            let searcher = coolfindpattern::PatternSearcher::new(&data, variant);
+            let variant_occs: Vec<usize> = searcher.collect();
+            if variant_occs.len() > 1 {
+                return Err(PatchError::SignatureOccurrenceMismatchAt {
+                    index: i,
+                    name: spec.name,
+                    occurrences: variant_occs.len(),
+                });
             }
-            1 => {
-                let addr = occs[0];
-                log::info!("patch[{}]: applying at offset 0x{:08X}", i, addr);
-                data[addr..addr + replacement.len()].copy_from_slice(replacement);
+            occs.extend(variant_occs);
+        }
+
+        match occs.as_slice() {
+            [] => {
+                return Err(PatchError::SignatureMissing {
+                    index: i,
+                    name: spec.name,
+                });
+            }
+            [addr] => {
+                let addr = *addr;
+                log::info!(
+                    "patch[{}] ({}): applying at offset 0x{:08X}",
+                    i,
+                    spec.name,
+                    addr
+                );
+                data[addr..addr + spec.replacement.len()].copy_from_slice(spec.replacement);
                 patched = true;
             }
-            n => {
-                return Err(PatchError::SignatureOccurrenceMismatch(n));
+            _ => {
+                return Err(PatchError::SignatureOccurrenceMismatchAt {
+                    index: i,
+                    name: spec.name,
+                    occurrences: occs.len(),
+                });
             }
         }
     }
@@ -393,7 +446,8 @@ fn patch(resolve_path: &str, dry_run: bool) -> Result<(), PatchError> {
         return Ok(());
     }
 
-    create_backup(Path::new(resolve_path))?;
+    let backup_path = create_backup(Path::new(resolve_path), version)?;
+    log::info!("backup written to: {}", backup_path.display());
 
     let Ok(_) = std::fs::write(resolve_path, data) else {
         Err(PatchError::WriteFailed)?
@@ -404,27 +458,94 @@ fn patch(resolve_path: &str, dry_run: bool) -> Result<(), PatchError> {
     Ok(())
 }
 
-fn create_backup(path: &Path) -> Result<(), PatchError> {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".bak");
-    let backup_path = PathBuf::from(name);
+fn create_backup(path: &Path, version: (u16, u16, u16)) -> Result<PathBuf, PatchError> {
     let mut source = std::fs::File::open(path).map_err(|_| PatchError::BackupFailed)?;
-    // Refuse existing backups, including symlinks, instead of overwriting originals.
-    let mut backup = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup_path)
-        .map_err(|_| PatchError::BackupFailed)?;
-    if std::io::copy(&mut source, &mut backup)
-        .and_then(|_| backup.flush())
-        .and_then(|_| backup.sync_all())
-        .is_err()
-    {
-        drop(backup);
-        let _ = std::fs::remove_file(backup_path);
-        return Err(PatchError::BackupFailed);
+
+    // Keep every backup: Resolve.exe.<major>.<minor>.<patch>.bak, then .1, .2, ...
+    // Existing files (including a legacy Resolve.exe.bak and symlinks) are never
+    // overwritten because create_new fails if the candidate path already exists.
+    let mut base = path.as_os_str().to_os_string();
+    base.push(format!(".{}.{}.{}", version.0, version.1, version.2));
+
+    let mut suffix = 0u64;
+    loop {
+        let mut name = base.clone();
+        if suffix > 0 {
+            name.push(format!(".{suffix}"));
+        }
+        name.push(".bak");
+        let backup_path = PathBuf::from(name);
+        let mut backup = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup_path)
+        {
+            Ok(backup) => backup,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                continue;
+            }
+            Err(error) => {
+                log::error!("unable to create backup {}: {error}", backup_path.display());
+                return Err(PatchError::BackupFailed);
+            }
+        };
+        if let Err(error) = std::io::copy(&mut source, &mut backup)
+            .and_then(|_| backup.flush())
+            .and_then(|_| backup.sync_all())
+        {
+            log::error!("unable to write backup {}: {error}", backup_path.display());
+            drop(backup);
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(PatchError::BackupFailed);
+        }
+        return Ok(backup_path);
     }
-    Ok(())
+}
+
+#[cfg(windows)]
+mod windows_ui {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(lpc_pids: *mut u32, lpdwprocesscount: u32) -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+
+    /// True when the process owns its console alone, as happens when the
+    /// executable is double-clicked and a fresh console window is created.
+    /// When started from an existing terminal, the shell is also attached.
+    pub fn launched_standalone() -> bool {
+        let mut pids = [0u32; 2];
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        count == 1
+    }
+
+    pub fn message_box(title: &str, message: &str, is_error: bool) {
+        fn wide(value: &str) -> Vec<u16> {
+            OsStr::new(value)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        let text = wide(message);
+        let caption = wide(title);
+        let flags = if is_error { 0x10 } else { 0x40 };
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), flags);
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -454,18 +575,40 @@ fn main() -> ExitCode {
     });
     match result {
         Ok(()) => {
-            log::info!(
-                "{}",
-                if dry_run {
-                    "Validation complete."
-                } else {
-                    "Successfully patched and configured."
-                }
-            );
+            let message = if dry_run {
+                "Validation complete."
+            } else {
+                "Successfully patched and configured."
+            };
+            log::info!("{message}");
+            #[cfg(windows)]
+            if windows_ui::launched_standalone() {
+                windows_ui::message_box("resolvepatch", message, false);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
-            log::error!("failed: {e}");
+            let message = e.to_string();
+            log::error!("failed: {message}");
+            let log_path = std::env::temp_dir().join("resolvepatch-error.log");
+            let log_path = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .ok()
+                .and_then(|mut file| {
+                    writeln!(file, "resolvepatch failed: {message}")
+                        .ok()
+                        .map(|_| log_path)
+                });
+            #[cfg(windows)]
+            if windows_ui::launched_standalone() {
+                let dialog = match &log_path {
+                    Some(path) => format!("{message}\n\nLog: {}", path.display()),
+                    None => message,
+                };
+                windows_ui::message_box("resolvepatch failed", &dialog, true);
+            }
             ExitCode::FAILURE
         }
     }
@@ -561,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_keeps_original_and_refuses_second_write() {
+    fn backup_keeps_every_version_without_overwriting() {
         let directory = std::env::temp_dir().join(format!(
             "resolvepatch-backup-test-{}-{}",
             std::process::id(),
@@ -572,14 +715,21 @@ mod tests {
         ));
         std::fs::create_dir(&directory).unwrap();
         let source = directory.join("Resolve.exe");
-        let backup = directory.join("Resolve.exe.bak");
+        let legacy_backup = directory.join("Resolve.exe.bak");
+        let first_backup = directory.join("Resolve.exe.21.2.2.bak");
+        let second_backup = directory.join("Resolve.exe.21.2.2.1.bak");
+        std::fs::write(&legacy_backup, b"legacy").unwrap();
         std::fs::write(&source, b"original").unwrap();
-        create_backup(&source).unwrap();
+        assert_eq!(create_backup(&source, (21, 2, 2)).unwrap(), first_backup);
         std::fs::write(&source, b"modified").unwrap();
-        assert!(create_backup(&source).is_err());
-        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        assert_eq!(create_backup(&source, (21, 2, 2)).unwrap(), second_backup);
+        assert_eq!(std::fs::read(&legacy_backup).unwrap(), b"legacy");
+        assert_eq!(std::fs::read(&first_backup).unwrap(), b"original");
+        assert_eq!(std::fs::read(&second_backup).unwrap(), b"modified");
         std::fs::remove_file(source).unwrap();
-        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_file(legacy_backup).unwrap();
+        std::fs::remove_file(first_backup).unwrap();
+        std::fs::remove_file(second_backup).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
 }
